@@ -126,3 +126,18 @@ class SessionBook:
         for sid in ids:
             self.stop(sid, now, 'grant revoked')
         return ids
+
+    def close_revoked_pairs(self, scopes: list[dict], now: int) -> list[str]:
+        """Close active sessions whose pinned grant/command/container matches a
+        revoked in-group pair scope, leaving every other combination usable."""
+        ids = []
+        for scope in scopes:
+            rows = self.db.execute('''SELECT session_id FROM debug_sessions
+                WHERE grant_id=? AND command=? AND container=? AND status='active' ''',
+                (scope['grant_id'], scope['command'], scope['container'])).fetchall()
+            for row in rows:
+                if row['session_id'] not in ids:
+                    ids.append(row['session_id'])
+        for sid in ids:
+            self.stop(sid, now, 'grant pair revoked')
+        return ids

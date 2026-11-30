@@ -41,6 +41,11 @@ class EvidenceBook:
             PRIMARY KEY(session_id,ordinal));
         """)
 
+    def _pair_revocations_available(self) -> bool:
+        return self.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='bundle_pair_revocations'").fetchone() is not None
+
     def append(self, session_id: str, ordinal: int, at_time: int, payload: str) -> str:
         session = self.sessions.get(session_id)
         if ordinal < 1:
@@ -59,11 +64,25 @@ class EvidenceBook:
                             (session_id, ordinal, at_time, payload, content_hash))
             revoke = self.db.execute('''SELECT r.grant_id,r.revoked_at FROM grant_revocations r
                 JOIN debug_sessions s ON s.grant_id=r.grant_id AND s.grant_version=r.version
-                WHERE s.session_id=? AND r.revoked_at<=?''', (session_id, at_time)).fetchone()
+                WHERE s.session_id=? AND r.revoked_at<=?
+                ORDER BY r.revoked_at,r.grant_id LIMIT 1''', (session_id, at_time)).fetchone()
+            reason = 'execution evidence arrived after grant revocation'
+            if revoke is None and self._pair_revocations_available():
+                # Merged-range credentials are revoked per actual combination:
+                # judge this fragment by the session's pinned command/container
+                # and the in-group pair revocations, not by credential identity.
+                revoke = self.db.execute('''SELECT s.grant_id AS grant_id,p.revoked_at AS revoked_at
+                    FROM bundle_pair_revocations p
+                    JOIN debug_sessions s ON s.command=p.command AND s.container=p.container
+                    JOIN bundle_grants g ON g.bundle=p.bundle AND g.grant_id=s.grant_id
+                    WHERE s.session_id=? AND p.revoked_at<=?
+                    ORDER BY p.revoked_at LIMIT 1''', (session_id, at_time)).fetchone()
+                if revoke:
+                    reason = 'execution evidence arrived after grant pair revocation'
             if revoke:
                 self.db.execute('INSERT INTO audit_violations VALUES (?,?,?,?,?,?)',
                                 (session_id, ordinal, revoke['grant_id'], revoke['revoked_at'],
-                                 at_time, 'execution evidence arrived after grant revocation'))
+                                 at_time, reason))
         return content_hash
 
     def seal(self, session_id: str, expected_segments: int) -> SealDecision:
