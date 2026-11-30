@@ -10,6 +10,7 @@ class TargetError(ValueError):
 class TargetBook:
     def __init__(self, db, sessions):
         self.db, self.sessions = db, sessions
+        sessions.targets = self
         db.executescript('''
         CREATE TABLE IF NOT EXISTS target_instances(
             uid TEXT PRIMARY KEY, epoch INTEGER NOT NULL);
@@ -52,7 +53,13 @@ class TargetBook:
                 self.db.execute('INSERT INTO target_entries VALUES (?,?,?,?,NULL,?)',
                                 (uid, container, path, 'link', destination))
 
-    def resolve(self, uid, container, path):
+    def entry(self, uid, container, path):
+        path = self.path(path)
+        return self.db.execute('SELECT * FROM target_entries WHERE uid=? AND container=? AND path=?',
+                               (uid, container, path)).fetchone()
+
+    def resolve(self, uid, container, path, overrides=None):
+        """Resolve a name to (inode, trace); overrides simulate a pending rebind."""
         seen, trace = set(), []
         path = self.path(path)
         while path not in seen:
@@ -64,7 +71,10 @@ class TargetBook:
             trace.append(path)
             if row['kind'] == 'file':
                 return row['inode'], trace
-            path = row['destination']
+            if overrides and path in overrides:
+                path = overrides[path]
+            else:
+                path = row['destination']
         raise TargetError('symbolic link cycle')
 
     def execute(self, session_id, effect, operation, path, argument=None):
@@ -91,9 +101,12 @@ class TargetBook:
             raise TargetError('read-only session cannot mutate target')
         uid, container = row['pod_uid'], row['container']
         self.path(path)
+        scope = self.sessions.scope_of(session_id)
+        if scope and path not in scope:
+            raise TargetError('path outside declared session scope')
         with self.db:
             if operation in ('read', 'write'):
-                inode, trace = self.resolve(uid, container, path)
+                inode, trace = self._data_target(session_id, scope, uid, container, path)
                 obj = self.db.execute('SELECT * FROM target_inodes WHERE uid=? AND container=? AND inode=?',
                                       (uid, container, inode)).fetchone()
                 result = dict(path=path, inode=inode, trace=trace, before=obj['value'], revision=obj['revision'])
@@ -102,29 +115,76 @@ class TargetBook:
                                     (str(argument), uid, container, inode))
                     result['after'], result['revision'] = str(argument), obj['revision'] + 1
             elif operation == 'rebind':
-                self.path(argument)
-                old = self.db.execute('SELECT * FROM target_entries WHERE uid=? AND container=? AND path=?',
-                                      (uid, container, path)).fetchone()
-                if old is None or old['kind'] != 'link':
-                    raise TargetError('rebind requires existing symbolic link')
-                self.db.execute('UPDATE target_entries SET destination=? WHERE uid=? AND container=? AND path=?',
-                                (argument, uid, container, path))
-                result = dict(path=path, before=old['destination'], after=argument)
+                result = self._rebind(uid, container, path, argument)
             else:
-                self.path(argument)
-                if self.db.execute('SELECT 1 FROM target_entries WHERE uid=? AND container=? AND path=?',
-                                   (uid, container, argument)).fetchone():
-                    raise TargetError('rename destination occupied')
-                old = self.db.execute('SELECT * FROM target_entries WHERE uid=? AND container=? AND path=?',
-                                      (uid, container, path)).fetchone()
-                if old is None:
-                    raise TargetError('rename source absent')
-                self.db.execute('UPDATE target_entries SET path=? WHERE uid=? AND container=? AND path=?',
-                                (argument, uid, container, path))
-                result = dict(before=path, after=argument, inode=old['inode'])
+                result = self._rename(session_id, scope, uid, container, path, argument)
             self.db.execute('INSERT INTO target_effects VALUES (?,?,?,?)',
                             (effect, session_id, request, json.dumps(result, ensure_ascii=False)))
         return result
+
+    def _data_target(self, session_id, scope, uid, container, path):
+        """Pick the inode a read or write actually lands on for this session."""
+        if not scope:
+            return self.resolve(uid, container, path)
+        held = self.sessions.occupancy_of(session_id)[path]
+        if scope[path] == 'pin':
+            return held[1], [path]
+        inode, trace = self.resolve(uid, container, path)
+        if inode != held[1]:
+            raise TargetError('declared name no longer resolves to the held object')
+        return inode, trace
+
+    def _rebind(self, uid, container, path, argument):
+        """Retarget a link, atomically transferring every affected follower.
+
+        The decision uses the current target state: each active follow session
+        whose name chain passes through this link is re-resolved against the
+        pending destination. If the new chain breaks or lands on an object
+        held by another session, the whole rebind is rejected and every
+        mapping and occupancy stays as it was.
+        """
+        self.path(argument)
+        old = self.entry(uid, container, path)
+        if old is None or old['kind'] != 'link':
+            raise TargetError('rebind requires existing symbolic link')
+        transfers, planned = [], set()
+        for dep in self.sessions.active_followers(uid, container):
+            _, trace = self.resolve(uid, container, dep['path'])
+            if path not in trace:
+                continue
+            try:
+                inode, _ = self.resolve(uid, container, dep['path'], overrides={path: argument})
+            except TargetError as exc:
+                raise TargetError(f'rebind breaks declared name of session {dep["session_id"]}: {exc}') from exc
+            holder = self.sessions.occupancy_holder(uid, container, 'inode', inode,
+                                                    exclude=dep['session_id'])
+            if holder is not None or inode in planned:
+                raise TargetError(f'rebind redirects session {dep["session_id"]} into an occupied object')
+            planned.add(inode)
+            transfers.append((dep['session_id'], dep['path'], inode))
+        self.db.execute('UPDATE target_entries SET destination=? WHERE uid=? AND container=? AND path=?',
+                        (argument, uid, container, path))
+        for follower, declared, inode in transfers:
+            self.sessions.transfer_occupancy(follower, declared, inode)
+        return dict(path=path, before=old['destination'], after=argument)
+
+    def _rename(self, session_id, scope, uid, container, path, argument):
+        """Move an entry, rejecting the move if it breaks a follower's chain."""
+        self.path(argument)
+        if self.entry(uid, container, argument) is not None:
+            raise TargetError('rename destination occupied')
+        old = self.entry(uid, container, path)
+        if old is None:
+            raise TargetError('rename source absent')
+        for dep in self.sessions.active_followers(uid, container):
+            _, trace = self.resolve(uid, container, dep['path'])
+            if path in trace:
+                raise TargetError(f'rename breaks declared name chain of session {dep["session_id"]}')
+        self.db.execute('UPDATE target_entries SET path=? WHERE uid=? AND container=? AND path=?',
+                        (argument, uid, container, path))
+        if scope and path in scope:
+            self.sessions.move_scoped_entry(session_id, path, argument)
+        return dict(before=path, after=argument, inode=old['inode'])
 
     def inspect(self, uid, container):
         return [dict(r) for r in self.db.execute('''SELECT e.path,e.kind,e.destination,e.inode,i.value,i.revision
