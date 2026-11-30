@@ -1,0 +1,59 @@
+{
+  "now": 12,
+  "policy": {
+    "namespaces": [
+      "prod"
+    ],
+    "pod_uid": "pod-7",
+    "commands": [
+      "read"
+    ],
+    "containers": [
+      "app"
+    ],
+    "max_duration": 30
+  },
+  "grant": {
+    "grant_id": "workflow-g1",
+    "version": 1,
+    "namespace": "prod",
+    "pod_uid": "pod-7",
+    "commands": [
+      "read"
+    ],
+    "containers": [
+      "app"
+    ],
+    "starts_at": 10,
+    "expires_at": 30
+  },
+  "pod": {
+    "uid": "pod-7",
+    "restart_epoch": 4,
+    "phase": "Running",
+    "containers": [
+      "app"
+    ]
+  },
+  "session": {
+    "session_id": "workflow-s1",
+    "grant_id": "workflow-g1",
+    "grant_version": 1,
+    "container": "app",
+    "command": "read",
+    "writable": false
+  },
+  "segments": [
+    {
+      "ordinal": 1,
+      "at_time": 14,
+      "payload": "diagnostic output one"
+    },
+    {
+      "ordinal": 2,
+      "at_time": 15,
+      "payload": "diagnostic output two"
+    }
+  ],
+  "expected_segments": 2
+}
